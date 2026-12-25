@@ -1,10 +1,11 @@
 import https from 'node:https';
 import { randomUUID } from 'node:crypto';
+import { rootCertificates } from 'node:tls';
 
 let cachedToken;
 let tokenRequest;
 const ca = process.env.GIGACHAT_CA_CERT_BASE64
-  ? Buffer.from(process.env.GIGACHAT_CA_CERT_BASE64, 'base64')
+  ? [...rootCertificates, Buffer.from(process.env.GIGACHAT_CA_CERT_BASE64.trim(), 'base64').toString('utf8')]
   : undefined;
 
 function requestJson(url, { method = 'POST', headers = {}, body } = {}) {
@@ -34,10 +35,10 @@ async function getToken() {
   if (cachedToken && cachedToken.expires > Date.now() + 60000) return cachedToken.value;
   if (!tokenRequest) {
     tokenRequest = (async () => {
-      const body = new URLSearchParams({ scope: process.env.GIGACHAT_SCOPE || 'GIGACHAT_API_PERS' }).toString();
+      const body = new URLSearchParams({ scope: process.env.GIGACHAT_SCOPE?.trim() || 'GIGACHAT_API_PERS' }).toString();
       const data = await requestJson('https://ngw.devices.sberbank.ru:9443/api/v2/oauth', {
         headers: {
-          Authorization: 'Basic ' + process.env.GIGACHAT_AUTH_KEY.trim(),
+          Authorization: 'Basic ' + process.env.GIGACHAT_AUTH_KEY.trim().replace(/^Basic\s+/i, ''),
           RqUID: randomUUID(),
           'Content-Type': 'application/x-www-form-urlencoded',
           Accept: 'application/json'
@@ -100,23 +101,42 @@ export default async function handler(req, res) {
   const school = process.env.SCHOOL_NAME || 'МБОУ «Гимназия»';
   const context = (process.env.SCHOOL_CONTEXT || '').slice(0, 10000);
   const system = `Ты школьный помощник гимназии «${school}». Отвечай по-русски, доброжелательно и понятно. Помогай с вопросами об учёбе, расписании, школьной жизни и подготовке отчётов. Не выдумывай факты о школе. Если расписание, контакты или правила неизвестны, прямо скажи об этом и предложи обратиться к администрации. Не запрашивай персональные данные учеников. Сведения о школе от администратора: ${context || 'Дополнительные сведения не предоставлены.'}`;
+  let stage = 'oauth';
   try {
     let token = await getToken();
+    stage = 'chat';
     const send = () => requestJson('https://api.giga.chat/v1/chat/completions', {
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ model: 'GigaChat', messages: [{ role: 'system', content: system }, ...messages], temperature: 0.6, max_tokens: 1200 })
+      body: JSON.stringify({ model: process.env.GIGACHAT_MODEL?.trim() || 'GigaChat', messages: [{ role: 'system', content: system }, ...messages], temperature: 0.6, max_tokens: 1200 })
     });
     let result;
     try { result = await send(); } catch (error) {
       if (error.upstreamStatus !== 401) throw error;
       cachedToken = undefined;
+      stage = 'oauth';
       token = await getToken();
+      stage = 'chat';
       result = await send();
     }
     const answer = result.choices?.[0]?.message?.content;
     if (typeof answer !== 'string' || !answer.trim()) throw new Error('Empty response');
     return reply(res, 200, { answer });
-  } catch {
-    return reply(res, 502, { error: 'Не удалось связаться с GigaChat. Проверьте ключ, доступ к API и сертификаты сервера.' });
+  } catch (error) {
+    const result = diagnostic(stage, error);
+    console.error('GigaChat connection failed', { stage, category: result.category, upstreamStatus: Number.isInteger(error?.upstreamStatus) ? error.upstreamStatus : null });
+    return reply(res, 502, { error: result.message });
   }
+}
+
+
+export function diagnostic(stage, error) {
+  const phase = stage === 'oauth' ? 'Авторизация' : 'Запрос к модели';
+  const status = error?.upstreamStatus;
+  if (status === 401 || status === 403) return {category: 'auth', message: phase + ': GigaChat отклонил доступ (' + status + '). Проверьте ключ, scope и права на модель.'};
+  if (status === 429) return {category: 'quota', message: phase + ': превышен лимит GigaChat (429).'};
+  if (Number.isInteger(status)) return {category: 'upstream_http', message: phase + ': GigaChat вернул HTTP ' + status + '.'};
+  const code = error?.code || '';
+  if (/CERT|SELF_SIGNED|UNABLE_TO_VERIFY|TLS_CERT/.test(code)) return {category: 'tls', message: phase + ': не удалось проверить TLS-сертификат GigaChat.'};
+  if (/ECONN|ENET|EHOST|ETIMEDOUT|EAI_AGAIN|ENOTFOUND/.test(code) || error?.message === 'Upstream timeout') return {category: 'network', message: phase + ': сервер Vercel не смог установить соединение с GigaChat.'};
+  return {category: 'other', message: phase + ': не удалось получить корректный ответ GigaChat.'};
 }
